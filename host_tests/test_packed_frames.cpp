@@ -51,16 +51,44 @@ static void testFastWaitsForAllSources() {
   PackedFrameBuilder b;
   b.setFastRequested(true);
   PackedFrame out[2];
-  CHECK(feed(b, 0x140, out) == 0);  // no 0xD1 / 0x360 yet
+  CHECK(feed(b, 0x140, out) == 0);  // no 0xD1 / 0x141 / 0x360 yet
   CHECK(feed(b, 0xD1, out) == 0);
-  CHECK(feed(b, 0x140, out) == 0);  // still no 0x360
+  CHECK(feed(b, 0x140, out) == 0);  // still no 0x141 / 0x360
   CHECK(feed(b, 0x360, out) == 0);  // 0x360 doesn't trigger by itself
+  CHECK(feed(b, 0x140, out) == 0);  // still no 0x141
+  CHECK(feed(b, 0x141, out) == 0);  // 0x141 doesn't trigger by itself
   CHECK(feed(b, 0x140, out) == 1);
   CHECK(out[0].pid == PACKED_FAST_PID);
   CHECK(out[0].length == PACKED_FAST_LENGTH);
-  // RPM: 0x140[2..3], accel 0x140[0], speed 0xD1[0..1], oil/coolant 0x360[2..3]
-  const uint8_t expected[7] = {0x42, 0x43, 0x40, 0xD0, 0xD1, 0x62, 0x63};
-  CHECK(memcmp(out[0].data, expected, 7) == 0);
+  // RPM: 0x140[2..3], accel 0x140[0], speed 0xD1[0..1], oil/coolant
+  // 0x360[2..3], gear from 0x141[6] = 0x46 -> low nibble 6.
+  const uint8_t expected[8] = {0x42, 0x43, 0x40, 0xD0, 0xD1, 0x62, 0x63, 6};
+  CHECK(memcmp(out[0].data, expected, 8) == 0);
+}
+
+// Gear as the Wi-Fi debug page and upstream's RaceChrono equation decode it:
+// low nibble of 0x141[6], 1-6 as is, 7 and up (neutral) as 0.
+static void testGearDecoding() {
+  PackedFrameBuilder b;
+  b.setFastRequested(true);
+  PackedFrame out[2];
+  uint8_t other[8] = {0};
+  b.onCanFrame(0xD1, other, 8, out);
+  b.onCanFrame(0x360, other, 8, out);
+  for (int raw = 0; raw < 256; raw++) {
+    uint8_t f141[8] = {0, 0, 0, 0, 0, 0, (uint8_t)raw, 0};
+    b.onCanFrame(0x141, f141, 8, out);
+    CHECK(b.onCanFrame(0x140, other, 8, out) == 1);
+    int g = raw & 0x0F;
+    int upstream = g * (1 - (g < 7 ? g : 7) / 7);  // integer division
+    CHECK(out[0].data[7] == upstream);
+  }
+  // A 0x141 too short to hold byte 6 is ignored: the last gear stays.
+  uint8_t f141[8] = {0, 0, 0, 0, 0, 0, 0x03, 0};
+  b.onCanFrame(0x141, f141, 8, out);
+  uint8_t shortFrame[6] = {0};
+  CHECK(b.onCanFrame(0x141, shortFrame, 6, out) == 0);
+  CHECK(b.onCanFrame(0x140, other, 8, out) == 1 && out[0].data[7] == 3);
 }
 
 static void testRpmEquationMatchesOriginal() {
@@ -71,6 +99,7 @@ static void testRpmEquationMatchesOriginal() {
   uint8_t f140[8] = {0x80, 0, 0x34, 0xD2, 0, 0, 0, 0};  // top 2 bits of [3] are flags
   uint8_t other[8] = {0};
   b.onCanFrame(0xD1, other, 8, out);
+  b.onCanFrame(0x141, other, 8, out);
   b.onCanFrame(0x360, other, 8, out);
   CHECK(b.onCanFrame(0x140, f140, 8, out) == 1);
   CHECK(bitsToUIntLe(out[0].data, 0, 14) == bitsToUIntLe(f140, 16, 14));
@@ -128,6 +157,7 @@ static void testShortFramesIgnored() {
   PackedFrame out[2];
   uint8_t d[8] = {0};
   b.onCanFrame(0xD1, d, 8, out);
+  b.onCanFrame(0x141, d, 8, out);
   b.onCanFrame(0x360, d, 8, out);
   CHECK(b.onCanFrame(0x140, d, 3, out) == 0);  // RPM needs bytes 2-3
 }
@@ -140,6 +170,7 @@ static void testShortD1Accepted() {
   b.setChassisRequested(true);
   PackedFrame out[2];
   uint8_t d1[4] = {0x11, 0x22, 0x33, 0x44};
+  feed(b, 0x141, out);
   feed(b, 0x360, out);
   feed(b, 0xD0, out);
   CHECK(b.onCanFrame(0xD1, d1, 4, out) == 0);
@@ -155,6 +186,7 @@ static void testBothFramesAtOnce() {
   b.setFastRequested(true);
   b.setChassisRequested(true);
   PackedFrame out[2];
+  feed(b, 0x141, out);
   feed(b, 0x360, out);
   feed(b, 0xD0, out);
   feed(b, 0xD1, out);
@@ -169,6 +201,7 @@ static void testResetForgetsEverything() {
   b.setFastRequested(true);
   PackedFrame out[2];
   feed(b, 0xD1, out);
+  feed(b, 0x141, out);
   feed(b, 0x360, out);
   CHECK(feed(b, 0x140, out) == 1);
   b.reset();
@@ -180,6 +213,7 @@ static void testResetForgetsEverything() {
 int main() {
   testNothingUntilRequested();
   testFastWaitsForAllSources();
+  testGearDecoding();
   testRpmEquationMatchesOriginal();
   testChassisOncePerCycle();
   testChassisAnyArrivalOrder();
