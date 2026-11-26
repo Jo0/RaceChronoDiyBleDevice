@@ -3,6 +3,8 @@
 // The single page served by web_debug.cpp. Polls /api/state (200 ms while
 // streaming, 1 s otherwise); that polling doubles as the heartbeat that keeps
 // a streaming session alive, so closing or backgrounding the tab ends it.
+// The page can also record what it receives and save it as CSV; that's done
+// entirely in the browser, nothing is stored on the board.
 static const char WEB_DEBUG_PAGE[] = R"html(<!doctype html>
 <html lang="en">
 <head>
@@ -91,6 +93,10 @@ static const char WEB_DEBUG_PAGE[] = R"html(<!doctype html>
 <div class="bar">
   <button id="toggle">Start CAN feed</button>
   <button id="units" class="ghost" title="Switch decoded values between metric and imperial">km/h · °C</button>
+  <button id="rec" class="ghost" disabled title="Record what this page receives, to save as CSV. Start the CAN feed first.">Record</button>
+  <span class="stat" id="recStat" hidden><span class="dot off"></span>Rec <b id="recTime">0:00</b> &middot; <b id="recRows">0</b> frames</span>
+  <button id="saveRaw" class="ghost" hidden title="One row per received frame: time, ID, bytes">Save raw CSV</button>
+  <button id="saveSig" class="ghost" hidden title="One row per poll: time and every decoded value, in the units selected">Save signals CSV</button>
   <span class="stat"><span id="linkDot" class="dot"></span><b id="link">connecting&hellip;</b></span>
   <span class="stat">CAN reader <b id="can">&ndash;</b></span>
   <span class="stat">Frames <b id="total">0</b></span>
@@ -131,6 +137,11 @@ let prev = new Map();   // id -> {count, data, t, hz}
 let prevTotal = null, prevT = 0, busHz = 0;
 
 function hexId(id) { return '0x' + id.toString(16).toUpperCase().padStart(3, '0'); }
+function hexToBytes(data, len) {
+  const b = [];
+  for (let i = 0; i < len; i++) b.push(parseInt(data.substr(i * 2, 2), 16));
+  return b;
+}
 
 // Decoded channels for FT86 gen1 (2013-2020 BRZ / 86 / FR-S), transcribed
 // from the RaceChrono equations in can_db/ft86.md. In RaceChrono terms, A is
@@ -255,9 +266,7 @@ function render(s) {
   const next = new Map();
   const byId = new Map();
   for (const [id, len, data, count, age] of frames) {
-    const b = [];
-    for (let i = 0; i < len; i++) b.push(parseInt(data.substr(i * 2, 2), 16));
-    if (streaming) byId.set(id, {b, age});
+    if (streaming) byId.set(id, {b: hexToBytes(data, len), age});
 
     const p = prev.get(id);
     let hz = 0;
@@ -278,7 +287,132 @@ function render(s) {
   prev = next;
   $('rows').innerHTML = streaming ? html.join('') : '';
   renderSignals(byId);
+
+  if (streaming) recordPoll(s, frames);
+  else if (rec && rec.running) {  // feed stopped: keep what we have
+    rec.running = false;
+    rec.endUnix = Date.now();
+  }
+  renderRec();
 }
+
+// Recording to CSV. The recording lives in this page's memory until it's
+// saved; the browser writes the file, nothing is stored on the board.
+//
+// The page only gets a snapshot per poll (200 ms): the latest frame of each
+// ID. So 50/100 Hz IDs are sampled at about 5 Hz, and the raw CSV's |skipped|
+// column counts the frames of that ID that came and went between two polls.
+// Times are the frame's own: the poll's time minus how old the frame was.
+//   unix_ms   this phone's clock (to line up with video or GPS logs)
+//   board_ms  the board's uptime
+let rec = null;  // {running, startUnix, polls: [{unix, board, frames}], rows, lastCount, saved}
+
+function recordPoll(s, frames) {
+  if (!rec || !rec.running) return;
+  const changed = [];
+  for (const [id, len, data, count, age] of frames) {
+    const last = rec.lastCount.get(id);
+    if (last === count) continue;  // no new frame of this ID since the last poll
+    const skipped = last === undefined || count < last ? '' : count - last - 1;
+    changed.push([id, len, data, count, age, skipped]);
+    rec.lastCount.set(id, count);
+  }
+  rec.polls.push({unix: Date.now(), board: s.uptimeMs, frames: changed});
+  rec.rows += changed.length;
+  rec.saved = false;
+}
+
+function renderRec() {
+  const running = !!(rec && rec.running);
+  const has = !!(rec && rec.rows);
+  $('rec').textContent = running ? 'Stop recording' : 'Record';
+  $('rec').className = running ? 'stop' : 'ghost';
+  $('rec').disabled = !running && !streaming;
+  $('recStat').hidden = !running;
+  $('saveRaw').hidden = $('saveSig').hidden = running || !has;
+  if (rec) {
+    const sec = Math.floor(((running ? Date.now() : rec.endUnix) - rec.startUnix) / 1000);
+    $('recTime').textContent = Math.floor(sec / 60) + ':' + String(sec % 60).padStart(2, '0');
+    $('recRows').textContent = rec.rows.toLocaleString();
+  }
+}
+
+$('rec').onclick = () => {
+  if (rec && rec.running) {
+    rec.running = false;
+  } else {
+    if (rec && rec.rows && !rec.saved &&
+        !confirm('Discard the last recording? It has not been saved.')) return;
+    rec = {running: true, startUnix: Date.now(), polls: [], rows: 0,
+           lastCount: new Map(), saved: true};
+  }
+  if (!rec.running) rec.endUnix = Date.now();
+  renderRec();
+};
+
+function stamp(ms) {
+  const d = new Date(ms), p = (n) => String(n).padStart(2, '0');
+  return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' +
+      p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
+}
+
+function saveCsv(name, lines) {
+  // The BOM makes Excel read the file as UTF-8 (for the ° in unit names).
+  const blob = new Blob(['﻿' + lines.join('\r\n') + '\r\n'], {type: 'text/csv'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  rec.saved = true;
+}
+
+// Bytes are decimal columns (Gear, say, is b6 & 15); |data| keeps the hex,
+// space-separated so spreadsheets don't read it as a number.
+$('saveRaw').onclick = () => {
+  const lines = ['unix_ms,board_ms,id,dlc,data,b0,b1,b2,b3,b4,b5,b6,b7,count,skipped'];
+  for (const p of rec.polls) {
+    for (const [id, len, data, count, age, skipped] of p.frames) {
+      const b = hexToBytes(data, len);
+      const cols = [];
+      for (let i = 0; i < 8; i++) cols.push(i < len ? b[i] : '');
+      lines.push([p.unix - age, p.board - age, hexId(id), len, data.replace(/(..)(?!$)/g, '$1 '),
+                  ...cols, count, skipped].join(','));
+    }
+  }
+  saveCsv('brz-can-raw-' + stamp(rec.startUnix) + '.csv', lines);
+};
+
+// One row per poll with every decoded tile, in the units currently selected.
+$('saveSig').onclick = () => {
+  const u = UNITS[unitSystem];
+  const head = ['unix_ms', 'board_ms'];
+  for (const s of SIGNALS) {
+    const unit = s.kind ? u[s.kind][0] : s.unit;
+    head.push(unit ? s.name + ' (' + unit + ')' : s.name);
+  }
+  const lines = [head.join(',')];
+  const latest = new Map();  // id -> bytes, as of this poll
+  for (const p of rec.polls) {
+    for (const [id, len, data] of p.frames) latest.set(id, hexToBytes(data, len));
+    const row = [p.unix, p.board];
+    for (const s of SIGNALS) {
+      const b = latest.get(s.id);
+      if (!b || b.length < s.n) { row.push(''); continue; }
+      let v = s.f(b);
+      if (s.kind) v = u[s.kind][1](v);
+      row.push(+v.toFixed(3));
+    }
+    lines.push(row.join(','));
+  }
+  saveCsv('brz-can-signals-' + stamp(rec.startUnix) + '.csv', lines);
+};
+
+window.addEventListener('beforeunload', (e) => {
+  if (rec && rec.rows && !rec.saved) { e.preventDefault(); e.returnValue = ''; }
+});
 
 // Diagnosis looks at how the counters moved over the last few seconds, not
 // at their since-boot totals, so old problems don't stick around forever.
