@@ -174,6 +174,10 @@ const SIGNALS = [
    // and 1 only for the 7 ("neutral") code.
    f: (b) => { const g = b[6] & 0xf; return g * (1 - Math.floor(Math.min(g, 7) / 7)); },
    fmt: (v) => (v === 0 ? 'N' : String(v))},
+  // 0x141 says 1 in reverse too; this is the reverse switch (found in car
+  // logs, 2026-11-29, next to the handbrake and brake pedal bits).
+  {g: 'Engine', name: 'Reverse', id: 0x152, n: 7, unit: '', f: (b) => (b[6] & 4) / 4,
+   fmt: (v) => (v ? 'R' : 'off')},
   {g: 'Engine', name: 'Coolant temp', id: 0x360, n: 4, kind: 'temp', f: (b) => b[3] - 40},
   {g: 'Engine', name: 'Oil temp', id: 0x360, n: 3, kind: 'temp', f: (b) => b[2] - 40},
 

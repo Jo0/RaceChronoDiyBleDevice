@@ -55,13 +55,19 @@ static void testFastWaitsForAllSources() {
   CHECK(feed(b, 0xD1, out) == 0);
   CHECK(feed(b, 0x140, out) == 0);  // still no 0x141 / 0x360
   CHECK(feed(b, 0x360, out) == 0);  // 0x360 doesn't trigger by itself
-  CHECK(feed(b, 0x140, out) == 0);  // still no 0x141
+  CHECK(feed(b, 0x140, out) == 0);  // still no 0x141 / 0x152
   CHECK(feed(b, 0x141, out) == 0);  // 0x141 doesn't trigger by itself
+  CHECK(feed(b, 0x140, out) == 0);  // still no 0x152
+  CHECK(feed(b, 0x152, out) == 0);  // 0x152 doesn't trigger by itself
   CHECK(feed(b, 0x140, out) == 1);
   CHECK(out[0].pid == PACKED_FAST_PID);
   CHECK(out[0].length == PACKED_FAST_LENGTH);
   // RPM: 0x140[2..3], accel 0x140[0], speed 0xD1[0..1], oil/coolant
   // 0x360[2..3], gear from 0x141[6] = 0x46 -> low nibble 6.
+  // (0x152[6] here is 0x56, which has the reverse bit set: see below.)
+  uint8_t f152[8] = {0};
+  CHECK(b.onCanFrame(0x152, f152, 8, out) == 0);
+  CHECK(feed(b, 0x140, out) == 1);
   const uint8_t expected[8] = {0x42, 0x43, 0x40, 0xD0, 0xD1, 0x62, 0x63, 6};
   CHECK(memcmp(out[0].data, expected, 8) == 0);
 }
@@ -74,6 +80,7 @@ static void testGearDecoding() {
   PackedFrame out[2];
   uint8_t other[8] = {0};
   b.onCanFrame(0xD1, other, 8, out);
+  b.onCanFrame(0x152, other, 8, out);
   b.onCanFrame(0x360, other, 8, out);
   for (int raw = 0; raw < 256; raw++) {
     uint8_t f141[8] = {0, 0, 0, 0, 0, 0, (uint8_t)raw, 0};
@@ -91,6 +98,37 @@ static void testGearDecoding() {
   CHECK(b.onCanFrame(0x140, other, 8, out) == 1 && out[0].data[7] == 3);
 }
 
+// Reverse: 0x141 says 1 (like first gear), so it comes from bit 2 of
+// 0x152[6]. Values are the ones logged in the car on 2026-11-29: 0x10 brake
+// pedal only, 0x18 brake + handbrake, 0x14 brake + reverse.
+static void testReverse() {
+  PackedFrameBuilder b;
+  b.setFastRequested(true);
+  PackedFrame out[2];
+  uint8_t other[8] = {0};
+  uint8_t f141[8] = {0, 0, 0, 0, 0, 0, 0xA1, 0};  // gear nibble 1
+  b.onCanFrame(0xD1, other, 8, out);
+  b.onCanFrame(0x360, other, 8, out);
+  b.onCanFrame(0x141, f141, 8, out);
+
+  const struct { uint8_t f152b6; int gear; } cases[] = {
+      {0x10, 1}, {0x18, 1}, {0x14, -1}, {0x04, -1}, {0x00, 1}};
+  for (const auto &c : cases) {
+    uint8_t f152[8] = {0xF0, 0x6C, 0, 0, 0, 0, c.f152b6, 0x82};
+    b.onCanFrame(0x152, f152, 8, out);
+    CHECK(b.onCanFrame(0x140, other, 8, out) == 1);
+    CHECK((int8_t)out[0].data[7] == c.gear);
+  }
+
+  // Reverse wins over 0x141's neutral code too (it reads 7 while the clutch
+  // is in mid-shift).
+  uint8_t f141n[8] = {0, 0, 0, 0, 0, 0, 0xA7, 0};
+  uint8_t f152r[8] = {0, 0, 0, 0, 0, 0, 0x14, 0};
+  b.onCanFrame(0x141, f141n, 8, out);
+  b.onCanFrame(0x152, f152r, 8, out);
+  CHECK(b.onCanFrame(0x140, other, 8, out) == 1 && (int8_t)out[0].data[7] == -1);
+}
+
 static void testRpmEquationMatchesOriginal() {
   // Original: bitsToUIntLe(raw, 16, 14) on 0x140. Packed: bitsToUIntLe(raw, 0, 14).
   PackedFrameBuilder b;
@@ -100,6 +138,7 @@ static void testRpmEquationMatchesOriginal() {
   uint8_t other[8] = {0};
   b.onCanFrame(0xD1, other, 8, out);
   b.onCanFrame(0x141, other, 8, out);
+  b.onCanFrame(0x152, other, 8, out);
   b.onCanFrame(0x360, other, 8, out);
   CHECK(b.onCanFrame(0x140, f140, 8, out) == 1);
   CHECK(bitsToUIntLe(out[0].data, 0, 14) == bitsToUIntLe(f140, 16, 14));
@@ -158,6 +197,7 @@ static void testShortFramesIgnored() {
   uint8_t d[8] = {0};
   b.onCanFrame(0xD1, d, 8, out);
   b.onCanFrame(0x141, d, 8, out);
+  b.onCanFrame(0x152, d, 8, out);
   b.onCanFrame(0x360, d, 8, out);
   CHECK(b.onCanFrame(0x140, d, 3, out) == 0);  // RPM needs bytes 2-3
 }
@@ -171,6 +211,7 @@ static void testShortD1Accepted() {
   PackedFrame out[2];
   uint8_t d1[4] = {0x11, 0x22, 0x33, 0x44};
   feed(b, 0x141, out);
+  feed(b, 0x152, out);
   feed(b, 0x360, out);
   feed(b, 0xD0, out);
   CHECK(b.onCanFrame(0xD1, d1, 4, out) == 0);
@@ -187,6 +228,7 @@ static void testBothFramesAtOnce() {
   b.setChassisRequested(true);
   PackedFrame out[2];
   feed(b, 0x141, out);
+  feed(b, 0x152, out);
   feed(b, 0x360, out);
   feed(b, 0xD0, out);
   feed(b, 0xD1, out);
@@ -202,6 +244,7 @@ static void testResetForgetsEverything() {
   PackedFrame out[2];
   feed(b, 0xD1, out);
   feed(b, 0x141, out);
+  feed(b, 0x152, out);
   feed(b, 0x360, out);
   CHECK(feed(b, 0x140, out) == 1);
   b.reset();
@@ -214,6 +257,7 @@ int main() {
   testNothingUntilRequested();
   testFastWaitsForAllSources();
   testGearDecoding();
+  testReverse();
   testRpmEquationMatchesOriginal();
   testChassisOncePerCycle();
   testChassisAnyArrivalOrder();

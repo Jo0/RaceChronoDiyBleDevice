@@ -2,7 +2,7 @@
 
 // Packed "virtual" CAN frames for FT86 gen1 (2013-2020 BRZ / 86 / FR-S).
 //
-// Instead of forwarding six real CAN IDs raw (~370 BLE notifications/s at
+// Instead of forwarding seven real CAN IDs raw (~420 BLE notifications/s at
 // native rates), the bytes RaceChrono's channels actually use are copied into
 // two virtual CAN IDs (~150 notifications/s), with no loss of update rate:
 //
@@ -12,13 +12,16 @@
 //     3-4  speed        <- 0xD1[0..1]   bytesToIntLe(raw, 3, 2) * 0.015694
 //     5    oil temp     <- 0x360[2]     bytesToUIntLe(raw, 5, 1) - 40
 //     6    coolant temp <- 0x360[3]     bytesToUIntLe(raw, 6, 1) - 40
-//     7    gear         <- 0x141[6]     bytesToUIntLe(raw, 7, 1)
-//          Decoded here, not copied: 0 = neutral, 1-6 = gear. The car's low
-//          nibble uses 7 (and up) for neutral; upstream's RaceChrono equation
-//          maps that with an integer-division trick, which isn't needed when
-//          the firmware does it. Same decoding as the Wi-Fi debug page.
-//          Reverse reads as 1, same as first gear (seen in the car; speeds
-//          stay positive going backwards too), so this can't show "R".
+//     7    gear         <- 0x141[6],    bytesToIntLe(raw, 7, 1)
+//                          0x152[6]
+//          Decoded here, not copied: -1 = reverse, 0 = neutral, 1-6 = gear.
+//          0x141's low nibble is the gear, with 7 (and up) for neutral;
+//          upstream's RaceChrono equation maps that with an integer-division
+//          trick, which isn't needed when the firmware does it. In reverse
+//          0x141 says 1, same as first gear, and the speeds don't go negative
+//          either. The reverse switch is bit 2 of 0x152[6] instead (next to
+//          the documented handbrake and brake pedal bits), found in car logs
+//          on 2026-11-29: set for exactly as long as R was selected.
 //
 //   0x7A1 (1953), 15 bytes, 50 Hz -- sent once 0xD0, 0xD1 and 0xD4 have all
 //   updated (they're sent together, 50 times a second):
@@ -80,7 +83,7 @@ public:
 
 private:
   enum Source {
-    SRC_D0, SRC_D1, SRC_D4, SRC_140, SRC_141, SRC_360, NUM_SOURCES
+    SRC_D0, SRC_D1, SRC_D4, SRC_140, SRC_141, SRC_152, SRC_360, NUM_SOURCES
   };
 
   // Latest payload of each source ID, and whether it was ever received.
