@@ -17,6 +17,8 @@
 //          nibble uses 7 (and up) for neutral; upstream's RaceChrono equation
 //          maps that with an integer-division trick, which isn't needed when
 //          the firmware does it. Same decoding as the Wi-Fi debug page.
+//          Reverse reads as 1, same as first gear (seen in the car; speeds
+//          stay positive going backwards too), so this can't show "R".
 //
 //   0x7A1 (1953), 15 bytes, 50 Hz -- sent once 0xD0, 0xD1 and 0xD4 have all
 //   updated (they're sent together, 50 times a second):
