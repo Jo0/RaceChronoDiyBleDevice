@@ -24,6 +24,7 @@ int PackedFrameBuilder::onCanFrame(uint32_t pid, const uint8_t *data,
     case 0xD4: source = SRC_D4; needed = 8; break;    // bytes 0-7
     case 0x140: source = SRC_140; needed = 4; break;  // bytes 0, 2, 3
     case 0x141: source = SRC_141; needed = 7; break;  // byte 6
+    case 0x152: source = SRC_152; needed = 7; break;  // byte 6
     case 0x360: source = SRC_360; needed = 4; break;  // bytes 2, 3
     default: return 0;
   }
@@ -59,7 +60,7 @@ int PackedFrameBuilder::onCanFrame(uint32_t pid, const uint8_t *data,
   }
 
   if (fastRequested && source == SRC_140 && seen[SRC_140] && seen[SRC_141] &&
-      seen[SRC_D1] && seen[SRC_360]) {
+      seen[SRC_152] && seen[SRC_D1] && seen[SRC_360]) {
     buildFast(&out[count++]);
   }
 
@@ -70,10 +71,14 @@ void PackedFrameBuilder::buildFast(PackedFrame *out) const {
   const uint8_t *f140 = latest[SRC_140];
   const uint8_t *d1 = latest[SRC_D1];
   const uint8_t *f360 = latest[SRC_360];
-  // Low nibble of 0x141[6]: 1-6 is the gear, 7 and up mean neutral.
-  uint8_t gear = latest[SRC_141][6] & 0x0F;
+  // Low nibble of 0x141[6]: 1-6 is the gear, 7 and up mean neutral. It says
+  // 1 in reverse too; the reverse switch is bit 2 of 0x152[6].
+  int8_t gear = latest[SRC_141][6] & 0x0F;
   if (gear >= 7) {
     gear = 0;
+  }
+  if (latest[SRC_152][6] & 0x04) {
+    gear = -1;
   }
 
   out->pid = PACKED_FAST_PID;
@@ -86,7 +91,7 @@ void PackedFrameBuilder::buildFast(PackedFrame *out) const {
   out->data[4] = d1[1];
   out->data[5] = f360[2];  // oil temp
   out->data[6] = f360[3];  // coolant temp
-  out->data[7] = gear;     // 0 = neutral
+  out->data[7] = (uint8_t)gear;  // -1 = reverse, 0 = neutral
 }
 
 void PackedFrameBuilder::buildChassis(PackedFrame *out) {
